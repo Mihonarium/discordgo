@@ -1,5 +1,27 @@
 # DiscordGo
 
+> **This is a fork of [bwmarrin/discordgo](https://github.com/bwmarrin/discordgo) with support for DAVE,
+> Discord's end-to-end encryption for voice.** Discord requires DAVE in voice channels; without it the voice
+> gateway closes the connection with code 4017. The fork speaks voice gateway version 8, handles the DAVE
+> handshake, and encrypts and decrypts audio in both directions (so receiving audio works too).
+>
+> The encryption itself is pluggable through the [godave](https://github.com/disgoorg/godave) `Session`
+> interface. Set `Session.DAVESessionCreate` before joining a voice channel:
+>
+> ```go
+> import (
+> 	"github.com/Mihonarium/discordgo"
+> 	"github.com/thomas-vilte/dave-go/session" // pure Go; or godave/golibdave for Discord's libdave
+> )
+>
+> dg, _ := discordgo.New("Bot " + token)
+> dg.DAVESessionCreate = session.CreateFunc()
+> vc, err := dg.ChannelVoiceJoin(guildID, channelID, false, false)
+> ```
+>
+> Received packets arrive on `vc.OpusRecv` already decrypted. `vc.UserIDForSSRC` tells whose audio a packet is.
+> Everything else is the same as upstream; the import path is `github.com/Mihonarium/discordgo`.
+
 [![Go Reference](https://pkg.go.dev/badge/github.com/bwmarrin/discordgo.svg)](https://pkg.go.dev/github.com/bwmarrin/discordgo) [![Go Report Card](https://goreportcard.com/badge/github.com/bwmarrin/discordgo)](https://goreportcard.com/report/github.com/bwmarrin/discordgo) [![CI](https://github.com/bwmarrin/discordgo/actions/workflows/ci.yml/badge.svg)](https://github.com/bwmarrin/discordgo/actions/workflows/ci.yml) [![Discord Gophers](https://img.shields.io/badge/Discord%20Gophers-%23discordgo-blue.svg)](https://discord.gg/golang) [![Discord API](https://img.shields.io/badge/Discord%20API-%23go_discordgo-blue.svg)](https://discord.com/invite/discord-api)
 
 <img align="right" alt="DiscordGo logo" src="docs/img/discordgo.svg" width="400">

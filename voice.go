@@ -14,19 +14,70 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/disgoorg/godave"
 	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // ------------------------------------------------------------------------------------------------
 // Code related to both VoiceConnection Websocket and UDP connections.
 // ------------------------------------------------------------------------------------------------
+
+// voiceGatewayVersion is the version of the voice gateway this code speaks.
+// Version 8 is the one that carries the DAVE (end-to-end encryption) messages.
+const voiceGatewayVersion = 8
+
+// Voice gateway opcodes.
+const (
+	voiceOpIdentify           = 0
+	voiceOpSelectProtocol     = 1
+	voiceOpReady              = 2
+	voiceOpHeartbeat          = 3
+	voiceOpSessionDescription = 4
+	voiceOpSpeaking           = 5
+	voiceOpHeartbeatACK       = 6
+	voiceOpHello              = 8
+	voiceOpClientsConnect     = 11
+	voiceOpClientConnect      = 12
+	voiceOpClientDisconnect   = 13
+
+	voiceOpDAVEPrepareTransition            = 21
+	voiceOpDAVEExecuteTransition            = 22
+	voiceOpDAVETransitionReady              = 23
+	voiceOpDAVEPrepareEpoch                 = 24
+	voiceOpDAVEMLSExternalSender            = 25
+	voiceOpDAVEMLSKeyPackage                = 26
+	voiceOpDAVEMLSProposals                 = 27
+	voiceOpDAVEMLSCommitWelcome             = 28
+	voiceOpDAVEMLSAnnounceCommit            = 29
+	voiceOpDAVEMLSWelcome                   = 30
+	voiceOpDAVEMLSInvalidCommitWelcome      = 31
+	voiceModeAES256GCM                      = "aead_aes256_gcm_rtpsize"
+	voiceModeXChaCha20Poly1305              = "aead_xchacha20_poly1305_rtpsize"
+	voiceCloseDisconnected                  = 4014
+	voiceCloseDAVERequired                  = 4017
+	voiceRTPPayloadTypeOpus            byte = 0x78
+)
+
+// voiceFatalCloseCodes are the close codes after which reconnecting can't help.
+var voiceFatalCloseCodes = []int{
+	4004,                   // authentication failed
+	4011,                   // server not found
+	4016,                   // unknown encryption mode
+	voiceCloseDAVERequired, // the channel needs DAVE and no DAVE session is configured
+	4021,                   // rate limited
+	4022,                   // call terminated (the channel was deleted)
+}
 
 // A VoiceConnection struct holds all the data and functions related to a Discord Voice Connection.
 type VoiceConnection struct {
@@ -71,6 +122,21 @@ type VoiceConnection struct {
 	op2 voiceOP2
 
 	voiceSpeakingUpdateHandlers []VoiceSpeakingUpdateHandler
+
+	// seqAck is the sequence number of the last numbered message from the
+	// voice gateway. It is sent back in heartbeats. -1 means none yet.
+	seqMu  sync.Mutex
+	seqAck int
+
+	// dave is the end-to-end encryption session. It lives as long as the
+	// VoiceConnection and is reset by the gateway on every new connection.
+	daveMu sync.Mutex
+	dave   godave.Session
+
+	// ssrcUsers maps the SSRCs of the other participants to their user IDs.
+	// DAVE keys are per user, so audio can't be decrypted without it.
+	ssrcMu    sync.RWMutex
+	ssrcUsers map[uint32]string
 }
 
 // VoiceSpeakingUpdateHandler type provides a function definition for the
@@ -86,23 +152,20 @@ func (v *VoiceConnection) Speaking(b bool) (err error) {
 	v.log(LogDebug, "called (%t)", b)
 
 	type voiceSpeakingData struct {
-		Speaking bool `json:"speaking"`
-		Delay    int  `json:"delay"`
+		Speaking int    `json:"speaking"`
+		Delay    int    `json:"delay"`
+		SSRC     uint32 `json:"ssrc"`
 	}
 
-	type voiceSpeakingOp struct {
-		Op   int               `json:"op"` // Always 5
-		Data voiceSpeakingData `json:"d"`
-	}
+	v.RLock()
+	ssrc := v.op2.SSRC
+	v.RUnlock()
 
-	if v.wsConn == nil {
-		return fmt.Errorf("no VoiceConnection websocket")
+	flags := 0
+	if b {
+		flags = 1 // microphone
 	}
-
-	data := voiceSpeakingOp{5, voiceSpeakingData{b, 0}}
-	v.wsMutex.Lock()
-	err = v.wsConn.WriteJSON(data)
-	v.wsMutex.Unlock()
+	err = v.wsWriteJSON(voiceOpSpeaking, voiceSpeakingData{flags, 0, ssrc})
 
 	v.Lock()
 	defer v.Unlock()
@@ -155,6 +218,7 @@ func (v *VoiceConnection) Disconnect() (err error) {
 
 	// Close websocket and udp connections
 	v.Close()
+	v.closeDAVE()
 
 	v.log(LogInformational, "Deleting VoiceConnection %s", v.GuildID)
 
@@ -218,6 +282,7 @@ func (v *VoiceConnection) Close() {
 
 // AddHandler adds a Handler for VoiceSpeakingUpdate events.
 func (v *VoiceConnection) AddHandler(h VoiceSpeakingUpdateHandler) {
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -231,25 +296,156 @@ type VoiceSpeakingUpdate struct {
 	Speaking bool   `json:"speaking"`
 }
 
+// UserIDForSSRC returns the ID of the user sending audio with the given SSRC,
+// or an empty string if Discord hasn't announced that user yet.
+func (v *VoiceConnection) UserIDForSSRC(ssrc uint32) string {
+	v.ssrcMu.RLock()
+	defer v.ssrcMu.RUnlock()
+	return v.ssrcUsers[ssrc]
+}
+
+// DAVE returns the end-to-end encryption session of this voice connection.
+func (v *VoiceConnection) DAVE() godave.Session {
+	return v.daveSession()
+}
+
 // ------------------------------------------------------------------------------------------------
 // Unexported Internal Functions Below.
 // ------------------------------------------------------------------------------------------------
 
 // A voiceOP4 stores the data for the voice operation 4 websocket event
-// which provides us with the NaCl SecretBox encryption key
+// which provides us with the transport encryption key and the DAVE version.
 type voiceOP4 struct {
-	SecretKey [32]byte `json:"secret_key"`
-	Mode      string   `json:"mode"`
+	SecretKey           [32]byte `json:"secret_key"`
+	Mode                string   `json:"mode"`
+	DAVEProtocolVersion int      `json:"dave_protocol_version"`
 }
 
 // A voiceOP2 stores the data for the voice operation 2 websocket event
 // which is sort of like the voice READY packet
 type voiceOP2 struct {
-	SSRC              uint32        `json:"ssrc"`
-	Port              int           `json:"port"`
-	Modes             []string      `json:"modes"`
-	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
-	IP                string        `json:"ip"`
+	SSRC  uint32   `json:"ssrc"`
+	Port  int      `json:"port"`
+	Modes []string `json:"modes"`
+	IP    string   `json:"ip"`
+}
+
+// voiceEvent is a text message from the voice gateway.
+type voiceEvent struct {
+	Operation int             `json:"op"`
+	Sequence  *int            `json:"seq"`
+	RawData   json.RawMessage `json:"d"`
+}
+
+// daveCallbacks lets the DAVE session send its messages over the voice websocket.
+type daveCallbacks struct {
+	v *VoiceConnection
+}
+
+func (c daveCallbacks) SendMLSKeyPackage(mlsKeyPackage []byte) error {
+	return c.v.wsWriteBinary(voiceOpDAVEMLSKeyPackage, mlsKeyPackage)
+}
+
+func (c daveCallbacks) SendMLSCommitWelcome(mlsCommitWelcome []byte) error {
+	return c.v.wsWriteBinary(voiceOpDAVEMLSCommitWelcome, mlsCommitWelcome)
+}
+
+func (c daveCallbacks) SendReadyForTransition(transitionID uint16) error {
+	return c.v.wsWriteJSON(voiceOpDAVETransitionReady, struct {
+		TransitionID uint16 `json:"transition_id"`
+	}{transitionID})
+}
+
+func (c daveCallbacks) SendInvalidCommitWelcome(transitionID uint16) error {
+	return c.v.wsWriteJSON(voiceOpDAVEMLSInvalidCommitWelcome, struct {
+		TransitionID uint16 `json:"transition_id"`
+	}{transitionID})
+}
+
+// daveSession returns the DAVE session of this connection, creating it on first use.
+// Without Session.DAVESessionCreate it is a no-op session, which Discord only
+// accepts in the (few) places that still allow calls without DAVE.
+func (v *VoiceConnection) daveSession() godave.Session {
+	v.daveMu.Lock()
+	defer v.daveMu.Unlock()
+
+	if v.dave != nil {
+		return v.dave
+	}
+
+	create := godave.SessionCreateFunc(godave.NewNoopSession)
+	var logger *slog.Logger
+	if v.session != nil {
+		if v.session.DAVESessionCreate != nil {
+			create = v.session.DAVESessionCreate
+		}
+		logger = v.session.DAVELogger
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	}
+
+	v.dave = create(logger.With("guild_id", v.GuildID), godave.UserID(v.UserID), daveCallbacks{v})
+	return v.dave
+}
+
+// closeDAVE releases the DAVE session. A new one is created if the connection is used again.
+func (v *VoiceConnection) closeDAVE() {
+	v.daveMu.Lock()
+	dave := v.dave
+	v.dave = nil
+	v.daveMu.Unlock()
+
+	if dave != nil {
+		_ = dave.Close()
+	}
+}
+
+// wsWrite sends a message over the voice websocket. It must not be called
+// while holding the VoiceConnection lock.
+func (v *VoiceConnection) wsWrite(messageType int, data []byte) error {
+	v.RLock()
+	wsConn := v.wsConn
+	v.RUnlock()
+
+	if wsConn == nil {
+		return errors.New("no VoiceConnection websocket")
+	}
+
+	v.wsMutex.Lock()
+	defer v.wsMutex.Unlock()
+	return wsConn.WriteMessage(messageType, data)
+}
+
+func (v *VoiceConnection) wsWriteJSON(op int, d interface{}) error {
+	data, err := json.Marshal(struct {
+		Op   int         `json:"op"`
+		Data interface{} `json:"d"`
+	}{op, d})
+	if err != nil {
+		return err
+	}
+	return v.wsWrite(websocket.TextMessage, data)
+}
+
+// wsWriteBinary sends a binary voice gateway message: one byte of opcode, then the payload.
+func (v *VoiceConnection) wsWriteBinary(op byte, payload []byte) error {
+	data := make([]byte, 0, 1+len(payload))
+	data = append(data, op)
+	data = append(data, payload...)
+	return v.wsWrite(websocket.BinaryMessage, data)
+}
+
+func (v *VoiceConnection) setSeqAck(seq int) {
+	v.seqMu.Lock()
+	v.seqAck = seq
+	v.seqMu.Unlock()
+}
+
+func (v *VoiceConnection) getSeqAck() int {
+	v.seqMu.Lock()
+	defer v.seqMu.Unlock()
+	return v.seqAck
 }
 
 // WaitUntilConnected waits for the Voice Connection to
@@ -283,6 +479,16 @@ func (v *VoiceConnection) open() (err error) {
 
 	v.log(LogInformational, "called")
 
+	// Tell the DAVE session which channel this is before any event of the
+	// new connection reaches it. Done before taking the lock, because the
+	// session may send over the websocket.
+	v.RLock()
+	channelID := v.ChannelID
+	v.RUnlock()
+	if id, perr := strconv.ParseUint(channelID, 10, 64); perr == nil {
+		v.daveSession().SetChannelID(godave.ChannelID(id))
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -298,7 +504,6 @@ func (v *VoiceConnection) open() (err error) {
 		if v.sessionID != "" {
 			break
 		}
-
 		if i > 20 { // only loop for up to 1 second total
 			return fmt.Errorf("did not receive voice Session ID in time")
 		}
@@ -309,8 +514,15 @@ func (v *VoiceConnection) open() (err error) {
 		v.Lock()
 	}
 
+	v.setSeqAck(-1)
+	v.ssrcMu.Lock()
+	v.ssrcUsers = make(map[uint32]string)
+	v.ssrcMu.Unlock()
+	v.aead = nil
+	v.nonceCounter = 0
+
 	// Connect to VoiceConnection Websocket
-	vg := "wss://" + strings.TrimSuffix(v.endpoint, ":80")
+	vg := "wss://" + strings.TrimSuffix(v.endpoint, ":80") + "/?v=" + strconv.Itoa(voiceGatewayVersion)
 	v.log(LogInformational, "connecting to voice endpoint %s", vg)
 	v.wsConn, _, err = v.session.Dialer.Dial(vg, nil)
 	if err != nil {
@@ -319,34 +531,30 @@ func (v *VoiceConnection) open() (err error) {
 		return
 	}
 
-	type voiceHandshakeData struct {
-		ServerID  string `json:"server_id"`
-		UserID    string `json:"user_id"`
-		SessionID string `json:"session_id"`
-		Token     string `json:"token"`
-	}
-	type voiceHandshakeOp struct {
-		Op   int                `json:"op"` // Always 0
-		Data voiceHandshakeData `json:"d"`
-	}
-	data := voiceHandshakeOp{0, voiceHandshakeData{v.GuildID, v.UserID, v.sessionID, v.token}}
-
-	v.wsMutex.Lock()
-	err = v.wsConn.WriteJSON(data)
-	v.wsMutex.Unlock()
-	if err != nil {
-		v.log(LogWarning, "error sending init packet, %s", err)
-		return
-	}
-
+	// The gateway opens with a Hello (op 8); the handshake continues from wsListen.
 	v.close = make(chan struct{})
 	go v.wsListen(v.wsConn, v.close)
 
-	// add loop/check for Ready bool here?
-	// then return false if not ready?
-	// but then wsListen will also err.
-
 	return
+}
+
+// identify introduces this client to the voice gateway. It is sent in reply to Hello.
+func (v *VoiceConnection) identify() error {
+	type voiceHandshakeData struct {
+		ServerID               string `json:"server_id"`
+		UserID                 string `json:"user_id"`
+		SessionID              string `json:"session_id"`
+		Token                  string `json:"token"`
+		MaxDAVEProtocolVersion int    `json:"max_dave_protocol_version"`
+	}
+
+	dave := v.daveSession()
+
+	v.RLock()
+	data := voiceHandshakeData{v.GuildID, v.UserID, v.sessionID, v.token, dave.MaxSupportedProtocolVersion()}
+	v.RUnlock()
+
+	return v.wsWriteJSON(voiceOpIdentify, data)
 }
 
 // wsListen listens on the voice websocket for messages and passes them
@@ -356,11 +564,11 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, close <-chan struct{}
 	v.log(LogInformational, "called")
 
 	for {
-		_, message, err := v.wsConn.ReadMessage()
+		messageType, message, err := wsConn.ReadMessage()
 		if err != nil {
 			// 4014 indicates a manual disconnection by someone in the guild;
 			// we shouldn't reconnect.
-			if websocket.IsCloseError(err, 4014) {
+			if websocket.IsCloseError(err, voiceCloseDisconnected) {
 				v.log(LogInformational, "received 4014 manual disconnection")
 
 				// Abandon the voice WS connection
@@ -392,6 +600,7 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, close <-chan struct{}
 				v.session.Unlock()
 
 				v.Close()
+				v.closeDAVE()
 
 				return
 			}
@@ -402,112 +611,285 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, close <-chan struct{}
 			v.RLock()
 			sameConnection := v.wsConn == wsConn
 			v.RUnlock()
-			if sameConnection {
-
-				v.log(LogError, "voice endpoint %s websocket closed unexpectedly, %s", v.endpoint, err)
-
-				// Start reconnect goroutine then exit.
-				go v.reconnect()
+			if !sameConnection {
+				return
 			}
+
+			// Some closes can't be fixed by connecting again.
+			if websocket.IsCloseError(err, voiceFatalCloseCodes...) {
+				if websocket.IsCloseError(err, voiceCloseDAVERequired) {
+					v.log(LogError, "voice endpoint %s requires DAVE end-to-end encryption; set Session.DAVESessionCreate, %s", v.endpoint, err)
+				} else {
+					v.log(LogError, "voice endpoint %s closed the connection for good, %s", v.endpoint, err)
+				}
+
+				v.session.Lock()
+				delete(v.session.VoiceConnections, v.GuildID)
+				v.session.Unlock()
+
+				v.Close()
+				v.closeDAVE()
+
+				return
+			}
+
+			v.log(LogError, "voice endpoint %s websocket closed unexpectantly, %s", v.endpoint, err)
+
+			// Start reconnect goroutine then exit.
+			go v.reconnect()
 			return
 		}
 
-		// Pass received message to voice event handler
+		// Stop if this connection was closed in the meantime
 		select {
 		case <-close:
 			return
 		default:
-			go v.onEvent(message)
 		}
+
+		// Events are handled one by one, in the order they arrive:
+		// the DAVE handshake depends on it.
+		v.onEvent(wsConn, close, messageType, message)
 	}
 }
 
 // wsEvent handles any voice websocket events. This is only called by the
 // wsListen() function.
-func (v *VoiceConnection) onEvent(message []byte) {
+func (v *VoiceConnection) onEvent(wsConn *websocket.Conn, close <-chan struct{}, messageType int, message []byte) {
+
+	if messageType == websocket.BinaryMessage {
+		v.onBinaryEvent(message)
+		return
+	}
 
 	v.log(LogDebug, "received: %s", string(message))
 
-	var e Event
+	var e voiceEvent
 	if err := json.Unmarshal(message, &e); err != nil {
 		v.log(LogError, "unmarshall error, %s", err)
 		return
 	}
 
+	if e.Sequence != nil {
+		v.setSeqAck(*e.Sequence)
+	}
+
 	switch e.Operation {
 
-	case 2: // READY
+	case voiceOpHello:
+		var hello struct {
+			HeartbeatInterval float64 `json:"heartbeat_interval"`
+		}
+		if err := json.Unmarshal(e.RawData, &hello); err != nil {
+			v.log(LogError, "OP8 unmarshall error, %s, %s", err, string(e.RawData))
+		}
+		interval := time.Duration(hello.HeartbeatInterval) * time.Millisecond
+		if interval <= 0 {
+			interval = 10 * time.Second
+		}
 
-		if err := json.Unmarshal(e.RawData, &v.op2); err != nil {
+		// Start the voice websocket heartbeat to keep the connection alive
+		go v.wsHeartbeat(wsConn, close, interval)
+
+		if err := v.identify(); err != nil {
+			v.log(LogWarning, "error sending init packet, %s", err)
+		}
+		return
+
+	case voiceOpReady:
+
+		v.Lock()
+		err := json.Unmarshal(e.RawData, &v.op2)
+		ssrc := v.op2.SSRC
+		v.Unlock()
+		if err != nil {
 			v.log(LogError, "OP2 unmarshall error, %s, %s", err, string(e.RawData))
 			return
 		}
 
-		// Start the voice websocket heartbeat to keep the connection alive
-		go v.wsHeartbeat(v.wsConn, v.close, v.op2.HeartbeatInterval)
-		// TODO monitor a chan/bool to verify this was successful
+		v.daveSession().AssignSsrcToCodec(ssrc, godave.CodecOpus)
 
 		// Start the UDP connection
-		err := v.udpOpen()
+		err = v.udpOpen()
 		if err != nil {
 			v.log(LogError, "error opening udp connection, %s", err)
 			return
 		}
 
-		// Start the opusSender.
-		// TODO: Should we allow 48000/960 values to be user defined?
-		// answer: no, 48k is required as per discord documentaiton and 960 is the most optimal frame size (based on testing)
+		v.Lock()
+		udpConn := v.udpConn
 		if v.OpusSend == nil {
 			v.OpusSend = make(chan []byte, 2)
 		}
-		go v.opusSender(v.udpConn, v.close, v.OpusSend, 48000, 960)
+		opusSend := v.OpusSend
+		deaf := v.deaf
+		if !deaf && v.OpusRecv == nil {
+			v.OpusRecv = make(chan *Packet, 2)
+		}
+		opusRecv := v.OpusRecv
+		v.Unlock()
+
+		// Start the opusSender.
+		// TODO: Should we allow 48000/960 values to be user defined?
+		// answer: no, 48k is required as per discord documentaiton and 960 is the most optimal frame size (based on testing)
+		go v.opusSender(udpConn, close, opusSend, 48000, 960)
 
 		// Start the opusReceiver
-		if !v.deaf {
-			if v.OpusRecv == nil {
-				v.OpusRecv = make(chan *Packet, 2)
-			}
-
-			go v.opusReceiver(v.udpConn, v.close, v.OpusRecv)
+		if !deaf {
+			go v.opusReceiver(udpConn, close, opusRecv)
 		}
 
 		return
 
-	case 3: // HEARTBEAT response
+	case voiceOpHeartbeatACK:
 		// add code to use this to track latency?
-		// TODO: maybe actually implement this, seems cool
 		return
 
-	case 4: // udp encryption secret key
-		v.Lock()
-		defer v.Unlock()
+	case voiceOpSessionDescription: // udp encryption secret key
 
-		v.op4 = voiceOP4{}
-		if err := json.Unmarshal(e.RawData, &v.op4); err != nil {
+		var op4 voiceOP4
+		if err := json.Unmarshal(e.RawData, &op4); err != nil {
 			v.log(LogError, "OP4 unmarshall error, %s, %s", err, string(e.RawData))
 			return
 		}
 
-		// TODO: error handling? meh
-		block, _ := aes.NewCipher(v.op4.SecretKey[:])
-		v.aead, _ = cipher.NewGCM(block)
-
-		return
-
-	case 5:
-		if len(v.voiceSpeakingUpdateHandlers) == 0 {
+		aead, err := newVoiceAEAD(op4.Mode, op4.SecretKey[:])
+		if err != nil {
+			v.log(LogError, "can't set up voice encryption, %s", err)
 			return
 		}
 
-		voiceSpeakingUpdate := &VoiceSpeakingUpdate{}
-		if err := json.Unmarshal(e.RawData, voiceSpeakingUpdate); err != nil {
+		v.Lock()
+		v.op4 = op4
+		v.aead = aead
+		v.Unlock()
+
+		// This starts (or restarts) the end-to-end encryption handshake.
+		v.daveSession().OnSelectProtocolAck(uint16(op4.DAVEProtocolVersion))
+		return
+
+	case voiceOpSpeaking:
+
+		var speaking struct {
+			UserID   string          `json:"user_id"`
+			SSRC     uint32          `json:"ssrc"`
+			Speaking json.RawMessage `json:"speaking"`
+		}
+		if err := json.Unmarshal(e.RawData, &speaking); err != nil {
 			v.log(LogError, "OP5 unmarshall error, %s, %s", err, string(e.RawData))
 			return
 		}
 
-		for _, h := range v.voiceSpeakingUpdateHandlers {
+		if speaking.UserID != "" && speaking.SSRC != 0 {
+			v.ssrcMu.Lock()
+			v.ssrcUsers[speaking.SSRC] = speaking.UserID
+			v.ssrcMu.Unlock()
+		}
+
+		v.RLock()
+		handlers := append([]VoiceSpeakingUpdateHandler(nil), v.voiceSpeakingUpdateHandlers...)
+		v.RUnlock()
+		if len(handlers) == 0 {
+			return
+		}
+
+		// "speaking" is a bitmask in current gateway versions and was a boolean before.
+		flags := strings.TrimSpace(string(speaking.Speaking))
+		voiceSpeakingUpdate := &VoiceSpeakingUpdate{
+			UserID:   speaking.UserID,
+			SSRC:     int(speaking.SSRC),
+			Speaking: flags != "" && flags != "0" && flags != "false" && flags != "null",
+		}
+
+		for _, h := range handlers {
 			h(v, voiceSpeakingUpdate)
 		}
+		return
+
+	case voiceOpClientsConnect:
+		var d struct {
+			UserIDs []string `json:"user_ids"`
+		}
+		if err := json.Unmarshal(e.RawData, &d); err != nil {
+			v.log(LogError, "OP11 unmarshall error, %s, %s", err, string(e.RawData))
+			return
+		}
+		dave := v.daveSession()
+		for _, userID := range d.UserIDs {
+			dave.AddUser(godave.UserID(userID))
+		}
+		return
+
+	case voiceOpClientConnect:
+		// Sent by some gateway versions when a participant's streams change.
+		// It is another place that says which SSRC belongs to which user.
+		var d struct {
+			UserID    string `json:"user_id"`
+			AudioSSRC uint32 `json:"audio_ssrc"`
+		}
+		if err := json.Unmarshal(e.RawData, &d); err != nil {
+			return
+		}
+		if d.UserID != "" && d.AudioSSRC != 0 {
+			v.ssrcMu.Lock()
+			v.ssrcUsers[d.AudioSSRC] = d.UserID
+			v.ssrcMu.Unlock()
+		}
+		return
+
+	case voiceOpClientDisconnect:
+		var d struct {
+			UserID string `json:"user_id"`
+		}
+		if err := json.Unmarshal(e.RawData, &d); err != nil {
+			v.log(LogError, "OP13 unmarshall error, %s, %s", err, string(e.RawData))
+			return
+		}
+		v.daveSession().RemoveUser(godave.UserID(d.UserID))
+
+		v.ssrcMu.Lock()
+		for ssrc, userID := range v.ssrcUsers {
+			if userID == d.UserID {
+				delete(v.ssrcUsers, ssrc)
+			}
+		}
+		v.ssrcMu.Unlock()
+		return
+
+	case voiceOpDAVEPrepareTransition:
+		var d struct {
+			TransitionID    uint16 `json:"transition_id"`
+			ProtocolVersion uint16 `json:"protocol_version"`
+		}
+		if err := json.Unmarshal(e.RawData, &d); err != nil {
+			v.log(LogError, "OP21 unmarshall error, %s, %s", err, string(e.RawData))
+			return
+		}
+		v.daveSession().OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+		return
+
+	case voiceOpDAVEExecuteTransition:
+		var d struct {
+			TransitionID uint16 `json:"transition_id"`
+		}
+		if err := json.Unmarshal(e.RawData, &d); err != nil {
+			v.log(LogError, "OP22 unmarshall error, %s, %s", err, string(e.RawData))
+			return
+		}
+		v.daveSession().OnDaveExecuteTransition(d.TransitionID)
+		return
+
+	case voiceOpDAVEPrepareEpoch:
+		var d struct {
+			Epoch           int    `json:"epoch"`
+			ProtocolVersion uint16 `json:"protocol_version"`
+		}
+		if err := json.Unmarshal(e.RawData, &d); err != nil {
+			v.log(LogError, "OP24 unmarshall error, %s, %s", err, string(e.RawData))
+			return
+		}
+		v.daveSession().OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+		return
 
 	default:
 		v.log(LogDebug, "unknown voice operation, %d, %s", e.Operation, string(e.RawData))
@@ -516,9 +898,54 @@ func (v *VoiceConnection) onEvent(message []byte) {
 	return
 }
 
+// onBinaryEvent handles the binary voice gateway messages, which carry the
+// MLS part of the DAVE handshake: two bytes of sequence number, one byte of
+// opcode, then the payload.
+func (v *VoiceConnection) onBinaryEvent(message []byte) {
+	if len(message) < 3 {
+		return
+	}
+
+	v.setSeqAck(int(binary.BigEndian.Uint16(message)))
+	op := int(message[2])
+	payload := message[3:]
+
+	v.log(LogDebug, "received binary voice operation %d, %d bytes", op, len(payload))
+
+	dave := v.daveSession()
+
+	switch op {
+	case voiceOpDAVEMLSExternalSender:
+		dave.OnDaveMLSExternalSenderPackage(payload)
+
+	case voiceOpDAVEMLSProposals:
+		dave.OnDaveMLSProposals(payload)
+
+	case voiceOpDAVEMLSAnnounceCommit:
+		if len(payload) < 2 {
+			return
+		}
+		dave.OnDaveMLSPrepareCommitTransition(binary.BigEndian.Uint16(payload), payload[2:])
+
+	case voiceOpDAVEMLSWelcome:
+		if len(payload) < 2 {
+			return
+		}
+		dave.OnDaveMLSWelcome(binary.BigEndian.Uint16(payload), payload[2:])
+
+	default:
+		v.log(LogDebug, "unknown binary voice operation, %d", op)
+	}
+}
+
+type voiceHeartbeatData struct {
+	T      int64 `json:"t"`
+	SeqAck int   `json:"seq_ack"`
+}
+
 type voiceHeartbeatOp struct {
-	Op   int `json:"op"` // Always 3
-	Data int `json:"d"`
+	Op   int                `json:"op"` // Always 3
+	Data voiceHeartbeatData `json:"d"`
 }
 
 // NOTE :: When a guild voice server changes how do we shut this down
@@ -534,12 +961,12 @@ func (v *VoiceConnection) wsHeartbeat(wsConn *websocket.Conn, close <-chan struc
 	}
 
 	var err error
-	ticker := time.NewTicker(i * time.Millisecond)
+	ticker := time.NewTicker(i)
 	defer ticker.Stop()
 	for {
 		v.log(LogDebug, "sending heartbeat packet")
 		v.wsMutex.Lock()
-		err = wsConn.WriteJSON(voiceHeartbeatOp{3, int(time.Now().Unix())})
+		err = wsConn.WriteJSON(voiceHeartbeatOp{voiceOpHeartbeat, voiceHeartbeatData{time.Now().UnixMilli(), v.getSeqAck()}})
 		v.wsMutex.Unlock()
 		if err != nil {
 			v.log(LogError, "error sending heartbeat to voice endpoint %s, %s", v.endpoint, err)
@@ -562,7 +989,7 @@ func (v *VoiceConnection) wsHeartbeat(wsConn *websocket.Conn, close <-chan struc
 type voiceUDPData struct {
 	Address string `json:"address"` // Public IP of machine running this code
 	Port    uint16 `json:"port"`    // UDP Port of machine running this code
-	Mode    string `json:"mode"`    // always "xsalsa20_poly1305"
+	Mode    string `json:"mode"`    // one of the modes the voice server offered
 }
 
 type voiceUDPD struct {
@@ -570,9 +997,33 @@ type voiceUDPD struct {
 	Data     voiceUDPData `json:"data"`
 }
 
-type voiceUDPOp struct {
-	Op   int       `json:"op"` // Always 1
-	Data voiceUDPD `json:"d"`
+// chooseVoiceMode picks the transport encryption mode: AES-256-GCM when the
+// voice server offers it, XChaCha20-Poly1305 (which it always offers) otherwise.
+func chooseVoiceMode(modes []string) (string, error) {
+	for _, preferred := range []string{voiceModeAES256GCM, voiceModeXChaCha20Poly1305} {
+		for _, mode := range modes {
+			if mode == preferred {
+				return mode, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no supported encryption mode in %v", modes)
+}
+
+// newVoiceAEAD creates the cipher for the transport encryption of voice packets.
+func newVoiceAEAD(mode string, key []byte) (cipher.AEAD, error) {
+	switch mode {
+	case voiceModeAES256GCM:
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(block)
+	case voiceModeXChaCha20Poly1305:
+		return chacha20poly1305.NewX(key)
+	default:
+		return nil, fmt.Errorf("unsupported encryption mode %q", mode)
+	}
 }
 
 // udpOpen opens a UDP connection to the voice server and completes the
@@ -598,6 +1049,11 @@ func (v *VoiceConnection) udpOpen() (err error) {
 
 	if v.endpoint == "" {
 		return fmt.Errorf("empty endpoint")
+	}
+
+	mode, err := chooseVoiceMode(v.op2.Modes)
+	if err != nil {
+		return err
 	}
 
 	host := v.op2.IP + ":" + strconv.Itoa(v.op2.Port)
@@ -632,7 +1088,9 @@ func (v *VoiceConnection) udpOpen() (err error) {
 	// of the response.  This should be our public IP and PORT as Discord
 	// saw us.
 	rb := make([]byte, 74)
+	_ = v.udpConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	rlen, _, err := v.udpConn.ReadFromUDP(rb)
+	_ = v.udpConn.SetReadDeadline(time.Time{})
 	if err != nil {
 		v.log(LogWarning, "udp read error, %s, %s", addr.String(), err)
 		return
@@ -657,15 +1115,19 @@ func (v *VoiceConnection) udpOpen() (err error) {
 
 	// Take the data from above and send it back to Discord to finalize
 	// the UDP connection handshake.
-
-	// AEAD AES256-GCM (RTP Size)	aead_aes256_gcm_rtpsize	32-bit incremental integer value, appended to payload	Available (Preferred)
-	data := voiceUDPOp{1, voiceUDPD{"udp", voiceUDPData{ip, port, "aead_aes256_gcm_rtpsize"}}}
+	data, err := json.Marshal(struct {
+		Op   int       `json:"op"` // Always 1
+		Data voiceUDPD `json:"d"`
+	}{voiceOpSelectProtocol, voiceUDPD{"udp", voiceUDPData{ip, port, mode}}})
+	if err != nil {
+		return
+	}
 
 	v.wsMutex.Lock()
-	err = v.wsConn.WriteJSON(data)
+	err = v.wsConn.WriteMessage(websocket.TextMessage, data)
 	v.wsMutex.Unlock()
 	if err != nil {
-		v.log(LogWarning, "udp write error, %#v, %s", data, err)
+		v.log(LogWarning, "udp write error, %s, %s", string(data), err)
 		return
 	}
 
@@ -723,6 +1185,7 @@ func (v *VoiceConnection) opusSender(udpConn *net.UDPConn, close <-chan struct{}
 	// TODO: this needs reviewing as I think there must be a better way.
 	v.Lock()
 	v.Ready = true
+	ssrc := v.op2.SSRC
 	v.Unlock()
 	defer func() {
 		v.Lock()
@@ -735,12 +1198,11 @@ func (v *VoiceConnection) opusSender(udpConn *net.UDPConn, close <-chan struct{}
 	var recvbuf []byte
 	var ok bool
 	udpHeader := make([]byte, 12)
-	nonce := make([]byte, 12)
 
 	// build the parts that don't change in the udpHeader
 	udpHeader[0] = 0x80
-	udpHeader[1] = 0x78
-	binary.BigEndian.PutUint32(udpHeader[8:], v.op2.SSRC)
+	udpHeader[1] = voiceRTPPayloadTypeOpus
+	binary.BigEndian.PutUint32(udpHeader[8:], ssrc)
 
 	// start a send loop that loops until buf chan is closed
 	ticker := time.NewTicker(time.Millisecond * time.Duration(size/(rate/1000)))
@@ -760,7 +1222,12 @@ func (v *VoiceConnection) opusSender(udpConn *net.UDPConn, close <-chan struct{}
 
 		v.RLock()
 		speaking := v.speaking
+		aead := v.aead
 		v.RUnlock()
+		if aead == nil {
+			// The encryption key hasn't arrived yet.
+			continue
+		}
 		if !speaking {
 			err := v.Speaking(true)
 			if err != nil {
@@ -768,18 +1235,29 @@ func (v *VoiceConnection) opusSender(udpConn *net.UDPConn, close <-chan struct{}
 			}
 		}
 
+		// End-to-end encrypt the frame (a no-op when the call has no DAVE).
+		dave := v.daveSession()
+		frame := make([]byte, dave.MaxEncryptedFrameSize(len(recvbuf)))
+		n, err := dave.Encrypt(ssrc, recvbuf, frame)
+		if err != nil {
+			v.log(LogWarning, "error encrypting the frame for DAVE, %s", err)
+			continue
+		}
+		frame = frame[:n]
+
 		// Add sequence and timestamp to udpPacket
 		binary.BigEndian.PutUint16(udpHeader[2:], sequence)
 		binary.BigEndian.PutUint32(udpHeader[4:], timestamp)
 
 		// encrypt the opus data
 		// add incrementing nonce counter as per discord's requirements
+		nonce := make([]byte, aead.NonceSize())
 		binary.LittleEndian.PutUint32(nonce[:4], v.nonceCounter)
 		v.nonceCounter++
 
-		sendbuf := v.aead.Seal(nil, nonce, recvbuf, udpHeader)
+		sendbuf := aead.Seal(nil, nonce, frame, udpHeader)
 		sendbuf = append(sendbuf, nonce[:4]...) // 4 byte nonce to ciphertext appended
-		sendbuf = append(udpHeader, sendbuf...) // final
+		sendbuf = append(append([]byte(nil), udpHeader...), sendbuf...)
 
 		// block here until we're exactly at the right time :)
 		// Then send rtp audio packet to Discord over UDP
@@ -789,7 +1267,7 @@ func (v *VoiceConnection) opusSender(udpConn *net.UDPConn, close <-chan struct{}
 		case <-ticker.C:
 			// continue
 		}
-		_, err := udpConn.Write(sendbuf)
+		_, err = udpConn.Write(sendbuf)
 
 		if err != nil {
 			v.log(LogError, "udp write error, %s", err)
@@ -831,7 +1309,6 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 	}
 
 	recvbuf := make([]byte, 2048)
-	var nonce [12]byte
 
 	for {
 		rlen, err := udpConn.Read(recvbuf)
@@ -859,15 +1336,15 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 			// continue loop
 		}
 
-		// For now, skip anything except RTP v2 packets (audio).
+		// Skip anything except RTP v2 packets that carry Opus audio.
 		// RTP v2 => top two bits are 10 (0x80).
-		if rlen < 12 || (recvbuf[0]&0xC0) != 0x80 {
+		if rlen < 12 || (recvbuf[0]&0xC0) != 0x80 || (recvbuf[1]&0x7F) != voiceRTPPayloadTypeOpus {
 			continue
 		}
 
 		// build a audio packet struct
 		p := Packet{}
-		p.Type = recvbuf[0:2]
+		p.Type = []byte{recvbuf[0], recvbuf[1]}
 		p.Sequence = binary.BigEndian.Uint16(recvbuf[2:4])
 		p.Timestamp = binary.BigEndian.Uint32(recvbuf[4:8])
 		p.SSRC = binary.BigEndian.Uint32(recvbuf[8:12])
@@ -878,6 +1355,7 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 		//   the extension payload is encrypted and must be stripped after decryption.
 		cc := int(recvbuf[0] & 0x0F)
 		hasExt := (recvbuf[0] & 0x10) != 0
+		hasPadding := (recvbuf[0] & 0x20) != 0
 
 		baseHeaderLen := 12 + (4 * cc)
 		if rlen < baseHeaderLen {
@@ -886,6 +1364,7 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 
 		aadLen := baseHeaderLen
 		extPayloadBytes := 0
+
 		if hasExt {
 			if rlen < baseHeaderLen+4 {
 				continue
@@ -905,27 +1384,56 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 		if len(payload) < 4 {
 			continue
 		}
-		nonceCounter := payload[len(payload)-4:]
+
+		v.RLock()
+		aead := v.aead
+		v.RUnlock()
+		if aead == nil {
+			continue
+		}
+
+		nonce := make([]byte, aead.NonceSize())
+		copy(nonce, payload[len(payload)-4:])
 		cipherTextPayload := payload[:len(payload)-4]
 
-		binary.LittleEndian.PutUint32(nonce[:4], binary.LittleEndian.Uint32(nonceCounter))
-
-		if v.aead == nil {
-			continue
-		}
 		// AAD must cover the unencrypted header portion.
-		if plain, err := v.aead.Open(nil, nonce[:], cipherTextPayload, recvbuf[:aadLen]); err == nil {
-			// If header extensions are present, strip decrypted extension payload to get to Opus.
-			if extPayloadBytes > 0 {
-				if len(plain) < extPayloadBytes {
-					continue
-				}
-				plain = plain[extPayloadBytes:]
-			}
-			p.Opus = plain
-		} else {
+		plain, err := aead.Open(nil, nonce, cipherTextPayload, recvbuf[:aadLen])
+		if err != nil {
 			continue
 		}
+
+		// If header extensions are present, strip decrypted extension payload to get to Opus.
+		if extPayloadBytes > 0 {
+			if len(plain) < extPayloadBytes {
+				continue
+			}
+			plain = plain[extPayloadBytes:]
+		}
+
+		// RTP padding is at the end of the payload; its last byte is its length.
+		if hasPadding && len(plain) > 0 {
+			paddingLen := int(plain[len(plain)-1])
+			if paddingLen > 0 && paddingLen <= len(plain) {
+				plain = plain[:len(plain)-paddingLen]
+			}
+		}
+
+		// A packet with nothing but padding carries no audio.
+		if len(plain) == 0 {
+			continue
+		}
+
+		// Decrypt the end-to-end encryption layer. The keys are per user, so
+		// until Discord says who an SSRC belongs to, the frame can't be decrypted.
+		dave := v.daveSession()
+		userID := godave.UserID(v.UserIDForSSRC(p.SSRC))
+		opus := make([]byte, dave.MaxDecryptedFrameSize(userID, len(plain)))
+		n, err := dave.Decrypt(userID, plain, opus)
+		if err != nil {
+			v.log(LogDebug, "can't decrypt a DAVE frame from SSRC %d, %s", p.SSRC, err)
+			continue
+		}
+		p.Opus = opus[:n]
 
 		if c != nil {
 			select {
@@ -965,6 +1473,7 @@ func (v *VoiceConnection) reconnect() {
 	v.Close()
 
 	wait := time.Duration(1)
+
 	for {
 
 		<-time.After(wait * time.Second)

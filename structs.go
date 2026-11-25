@@ -14,12 +14,14 @@ package discordgo
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
 	"sync"
 	"time"
 
+	"github.com/disgoorg/godave"
 	"github.com/gorilla/websocket"
 )
 
@@ -89,6 +91,19 @@ type Session struct {
 
 	// Stores a mapping of guild id's to VoiceConnections
 	VoiceConnections map[string]*VoiceConnection
+
+	// DAVESessionCreate creates the DAVE (voice end-to-end encryption) session
+	// of each voice connection. Discord requires DAVE in voice channels, so set
+	// this to an implementation of godave.Session before joining one, for example
+	// session.CreateFunc() from github.com/thomas-vilte/dave-go/session (pure Go)
+	// or golibdave.NewSession from github.com/disgoorg/godave/golibdave (libdave).
+	// When nil, a no-op session is used and Discord closes the voice connection
+	// with code 4017 wherever DAVE is required.
+	DAVESessionCreate godave.SessionCreateFunc
+
+	// DAVELogger is the logger handed to DAVE sessions. When nil, they log
+	// warnings and errors to standard error.
+	DAVELogger *slog.Logger
 
 	// Managed state object, updated internally with events when
 	// StateEnabled is true.
