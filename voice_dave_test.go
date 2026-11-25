@@ -388,6 +388,28 @@ func testVoiceGateway(t *testing.T, mode string) {
 	case <-time.After(200 * time.Millisecond):
 	}
 
+	// A packet that doesn't decrypt with the transport key, and one that isn't audio.
+	broken := rtp(theirSSRC, fakeDAVESeal(theirUser, opus))
+	broken[len(broken)-6] ^= 0xFF
+	if _, err := udp.WriteToUDP(broken, clientAddr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udp.WriteToUDP([]byte{0x80, 0xC9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, clientAddr); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		stats := v.ReceiveStats()
+		if stats.Packets == 4 && stats.Delivered == 1 && stats.DAVEFailed == 1 && stats.UnknownUser == 1 &&
+			stats.TransportFailed == 1 && stats.NotAudio == 1 && stats.SpeakingUpdates == 1 && stats.LastDAVEError != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected receive counters: %+v", stats)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
 	// Sending: the frame is DAVE-encrypted, then encrypted for transport.
 	v.OpusSend <- []byte("our opus frame")
 	var speaking struct {
@@ -427,6 +449,12 @@ func testVoiceGateway(t *testing.T, mode string) {
 	}
 	if _, exists := s.VoiceConnections[v.GuildID]; exists {
 		t.Error("the voice connection wasn't forgotten on disconnect")
+	}
+
+	// A reconnect that was already under way must not bring the connection back.
+	v.reconnect()
+	if _, exists := s.VoiceConnections[v.GuildID]; exists {
+		t.Error("the voice connection came back after a disconnect")
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/godave"
@@ -137,6 +138,55 @@ type VoiceConnection struct {
 	// DAVE keys are per user, so audio can't be decrypted without it.
 	ssrcMu    sync.RWMutex
 	ssrcUsers map[uint32]string
+
+	// disconnected is set by Disconnect, so that a reconnect that is already
+	// under way doesn't bring the connection back.
+	disconnected bool
+
+	recvPackets, recvNotAudio, recvTransportFailed, recvEmpty atomic.Uint64
+	recvDAVEFailed, recvDelivered, recvUnknownUser            atomic.Uint64
+	recvSpeakingUpdates                                       atomic.Uint64
+	recvLastDAVEError                                         atomic.Value
+}
+
+// VoiceReceiveStats says what happened to the packets received from the voice
+// server since the VoiceConnection was created. It is there to find out why
+// audio isn't arriving: each packet is counted once in Packets and once in
+// the stage where it ended.
+type VoiceReceiveStats struct {
+	Packets         uint64 // UDP packets read
+	NotAudio        uint64 // not an RTP packet with Opus audio (RTCP, keep-alive replies, video)
+	TransportFailed uint64 // couldn't be decrypted with the transport key
+	Empty           uint64 // had nothing but padding
+	DAVEFailed      uint64 // couldn't be decrypted end to end
+	Delivered       uint64 // passed on to OpusRecv
+
+	// UnknownUser counts the packets, among DAVEFailed and Delivered, from
+	// streams Discord hadn't yet said the user of.
+	UnknownUser uint64
+	// SpeakingUpdates counts the Speaking messages received, which are what
+	// tells whose stream is whose.
+	SpeakingUpdates uint64
+	// LastDAVEError is the most recent end-to-end decryption error.
+	LastDAVEError string
+}
+
+// ReceiveStats returns the receive counters of this voice connection.
+func (v *VoiceConnection) ReceiveStats() VoiceReceiveStats {
+	stats := VoiceReceiveStats{
+		Packets:         v.recvPackets.Load(),
+		NotAudio:        v.recvNotAudio.Load(),
+		TransportFailed: v.recvTransportFailed.Load(),
+		Empty:           v.recvEmpty.Load(),
+		DAVEFailed:      v.recvDAVEFailed.Load(),
+		Delivered:       v.recvDelivered.Load(),
+		UnknownUser:     v.recvUnknownUser.Load(),
+		SpeakingUpdates: v.recvSpeakingUpdates.Load(),
+	}
+	if err, ok := v.recvLastDAVEError.Load().(string); ok {
+		stats.LastDAVEError = err
+	}
+	return stats
 }
 
 // VoiceSpeakingUpdateHandler type provides a function definition for the
@@ -207,10 +257,13 @@ func (v *VoiceConnection) Disconnect() (err error) {
 
 	// Send a OP4 with a nil channel to disconnect
 	v.Lock()
+	v.disconnected = true
 	if v.sessionID != "" {
 		data := voiceChannelJoinOp{4, voiceChannelJoinData{&v.GuildID, nil, true, true}}
 		v.session.wsMutex.Lock()
-		err = v.session.wsConn.WriteJSON(data)
+		if v.session.wsConn != nil {
+			err = v.session.wsConn.WriteJSON(data)
+		}
 		v.session.wsMutex.Unlock()
 		v.sessionID = ""
 	}
@@ -780,6 +833,7 @@ func (v *VoiceConnection) onEvent(wsConn *websocket.Conn, close <-chan struct{},
 			return
 		}
 
+		v.recvSpeakingUpdates.Add(1)
 		if speaking.UserID != "" && speaking.SSRC != 0 {
 			v.ssrcMu.Lock()
 			v.ssrcUsers[speaking.SSRC] = speaking.UserID
@@ -1336,9 +1390,12 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 			// continue loop
 		}
 
+		v.recvPackets.Add(1)
+
 		// Skip anything except RTP v2 packets that carry Opus audio.
 		// RTP v2 => top two bits are 10 (0x80).
 		if rlen < 12 || (recvbuf[0]&0xC0) != 0x80 || (recvbuf[1]&0x7F) != voiceRTPPayloadTypeOpus {
+			v.recvNotAudio.Add(1)
 			continue
 		}
 
@@ -1359,6 +1416,7 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 
 		baseHeaderLen := 12 + (4 * cc)
 		if rlen < baseHeaderLen {
+			v.recvNotAudio.Add(1)
 			continue
 		}
 
@@ -1367,6 +1425,7 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 
 		if hasExt {
 			if rlen < baseHeaderLen+4 {
+				v.recvNotAudio.Add(1)
 				continue
 			}
 			// Extension length is in 32-bit words at the end of the extension preamble.
@@ -1375,13 +1434,10 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 			aadLen = baseHeaderLen + 4
 		}
 
-		if rlen < aadLen+4 {
-			continue
-		}
-
 		// decrypt opus data
 		payload := recvbuf[aadLen:rlen]
 		if len(payload) < 4 {
+			v.recvNotAudio.Add(1)
 			continue
 		}
 
@@ -1389,6 +1445,7 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 		aead := v.aead
 		v.RUnlock()
 		if aead == nil {
+			v.recvTransportFailed.Add(1)
 			continue
 		}
 
@@ -1399,12 +1456,14 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 		// AAD must cover the unencrypted header portion.
 		plain, err := aead.Open(nil, nonce, cipherTextPayload, recvbuf[:aadLen])
 		if err != nil {
+			v.recvTransportFailed.Add(1)
 			continue
 		}
 
 		// If header extensions are present, strip decrypted extension payload to get to Opus.
 		if extPayloadBytes > 0 {
 			if len(plain) < extPayloadBytes {
+				v.recvEmpty.Add(1)
 				continue
 			}
 			plain = plain[extPayloadBytes:]
@@ -1420,6 +1479,7 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 
 		// A packet with nothing but padding carries no audio.
 		if len(plain) == 0 {
+			v.recvEmpty.Add(1)
 			continue
 		}
 
@@ -1427,13 +1487,19 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 		// until Discord says who an SSRC belongs to, the frame can't be decrypted.
 		dave := v.daveSession()
 		userID := godave.UserID(v.UserIDForSSRC(p.SSRC))
+		if userID == "" {
+			v.recvUnknownUser.Add(1)
+		}
 		opus := make([]byte, dave.MaxDecryptedFrameSize(userID, len(plain)))
 		n, err := dave.Decrypt(userID, plain, opus)
 		if err != nil {
+			v.recvDAVEFailed.Add(1)
+			v.recvLastDAVEError.Store(err.Error())
 			v.log(LogDebug, "can't decrypt a DAVE frame from SSRC %d, %s", p.SSRC, err)
 			continue
 		}
 		p.Opus = opus[:n]
+		v.recvDelivered.Add(1)
 
 		if c != nil {
 			select {
@@ -1480,6 +1546,15 @@ func (v *VoiceConnection) reconnect() {
 		wait *= 2
 		if wait > 600 {
 			wait = 600
+		}
+
+		// Don't come back to a channel the application has left in the meantime.
+		v.RLock()
+		disconnected := v.disconnected
+		v.RUnlock()
+		if disconnected {
+			v.log(LogInformational, "not reconnecting to channel %s: the connection was disconnected", v.ChannelID)
+			return
 		}
 
 		if v.session.DataReady == false || v.session.wsConn == nil {
