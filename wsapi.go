@@ -28,6 +28,11 @@ import (
 // a websocket that already is open.
 var ErrWSAlreadyOpen = errors.New("web socket already opened")
 
+// ErrGatewaySessionRejected is returned by Open when Discord answers the
+// Identify or Resume with Invalid Session (Op 9) or Reconnect (Op 7).
+// Calling Open again starts over with a new connection.
+var ErrGatewaySessionRejected = errors.New("the gateway rejected the session")
+
 // ErrWSNotFound is thrown when you attempt to use a websocket
 // that doesn't exist
 var ErrWSNotFound = errors.New("no websocket connection exists")
@@ -181,6 +186,27 @@ func (s *Session) Open() error {
 	if err != nil {
 		return err
 	}
+
+	// Discord can also answer with Invalid Session (Op 9), for example when
+	// the session can't be resumed, or with Reconnect (Op 7). onEvent handles
+	// those by closing the session, which takes the lock this function holds:
+	// it would wait for it forever, and the session would never reconnect.
+	// So they are handled here: fail, and let the caller connect again.
+	if first, derr := decodeGatewayEvent(mt, m); derr == nil && (first.Operation == 9 || first.Operation == 7) {
+		if first.Operation == 9 {
+			var resumable bool
+			_ = json.Unmarshal(first.RawData, &resumable)
+			if !resumable {
+				s.log(LogInformational, "Gateway session is not resumable, discarding its information")
+				s.resumeGatewayURL = ""
+				s.sessionID = ""
+				atomic.StoreInt64(s.sequence, 0)
+			}
+		}
+		err = fmt.Errorf("%w: got Op %d in reply to identify or resume", ErrGatewaySessionRejected, first.Operation)
+		return err
+	}
+
 	e, err = s.onEvent(mt, m)
 	if err != nil {
 		return err
@@ -212,6 +238,24 @@ func (s *Session) Open() error {
 
 	s.log(LogInformational, "exiting")
 	return nil
+}
+
+// decodeGatewayEvent reads the envelope of a gateway message without acting on it.
+func decodeGatewayEvent(messageType int, message []byte) (*Event, error) {
+	var reader io.Reader = bytes.NewReader(message)
+	if messageType == websocket.BinaryMessage {
+		z, err := zlib.NewReader(reader)
+		if err != nil {
+			return nil, err
+		}
+		defer z.Close()
+		reader = z
+	}
+	var e Event
+	if err := json.NewDecoder(reader).Decode(&e); err != nil {
+		return nil, err
+	}
+	return &e, nil
 }
 
 // listen polls the websocket connection for events, it will stop when the
